@@ -48,7 +48,7 @@ class InferenceAutoBatchTests(unittest.TestCase):
                 raw, coords, [np.zeros((3, 2), dtype=int)] * 10)
         np.testing.assert_allclose(result, torch.sigmoid(torch.from_numpy(raw)).numpy())
         np.testing.assert_array_equal(weights, np.ones(raw.shape[1:]))
-        self.assertEqual(model.calls, [10, 8, 6, 4])
+        self.assertEqual([n for n in model.calls if n > 1], [10, 8, 6, 4])
         self.assertEqual(model._sknext_inference_batch, ('key', 6))
 
     def test_shared_runtime_retry_preserves_order_and_caches_reduced_batch(self):
@@ -67,11 +67,38 @@ class InferenceAutoBatchTests(unittest.TestCase):
         with patch('torch.cuda.empty_cache'):
             result = predict_inference_batches(model, cfg, 'cpu', inputs, predict)
             np.testing.assert_array_equal(result, inputs * 2)
-            self.assertEqual(calls, [10, 8, 6, 6, 6, 5])
+            self.assertEqual([n for n in calls if n > 1], [10, 8, 6, 6, 6, 5])
             self.assertEqual(model._sknext_inference_batch, ('key', 6))
             calls.clear()
             predict_inference_batches(model, cfg, 'cpu', inputs, predict)
             self.assertEqual(calls, [6, 6, 6, 5])
+
+    def test_silent_wrong_slot_is_retried_and_partial_batch_is_verified(self):
+        model = torch.nn.Identity()
+        model._sknext_inference_batch = ('key', 96)
+        cfg = {'INFER': {'AUTO_BATCH_SIZE': True}}
+        inputs = np.linspace(0, 1, 132, dtype=np.float32)[:, None]
+        calls = []
+
+        def predict(patches):
+            size = len(patches)
+            calls.append(size)
+            result = patches.copy()
+            if size > 64:
+                result[64:] = 0.4872693
+            elif size == 12:
+                # An intermediate slot fails for this shorter execution shape.
+                result[3] = 0.125
+            return result
+
+        with patch('torch.cuda.empty_cache'):
+            result = predict_inference_batches(model, cfg, 'cpu', inputs, predict)
+        np.testing.assert_array_equal(result, inputs)
+        self.assertEqual(model._sknext_inference_batch[1], 60)
+        self.assertEqual(model._sknext_batch_limits[12], 9)
+        calls.clear()
+        np.testing.assert_array_equal(predict_inference_batches(model, cfg, 'cpu', inputs, predict), inputs)
+        self.assertEqual(calls, [60, 60, 9, 3])
 
     def test_shared_retry_propagates_manual_single_patch_and_other_errors(self):
         model = torch.nn.Identity()
@@ -85,6 +112,24 @@ class InferenceAutoBatchTests(unittest.TestCase):
                     predict_inference_batches(model, cfg, 'cpu', np.zeros((size, 1)),
                                               lambda values: (_ for _ in ()).throw(error('test')))
                 clear.assert_not_called()
+
+    def test_healthy_large_batch_is_cached_per_model(self):
+        cfg = {'INFER': {'AUTO_BATCH_SIZE': True}}
+        patches = np.linspace(0, 1, 96)[:, None]
+        for worker in (torch.nn.Identity(), torch.nn.Identity()):
+            worker._sknext_inference_batch = ('key', 96)
+            calls = []
+
+            def predict(batch):
+                calls.append(len(batch))
+                return batch.copy()
+
+            result = predict_inference_batches(worker, cfg, 'cpu', patches, predict)
+            np.testing.assert_array_equal(result, patches)
+            self.assertEqual(calls, [96] + [1] * 96)
+            calls.clear()
+            predict_inference_batches(worker, cfg, 'cpu', patches, predict)
+            self.assertEqual(calls, [96])
 
     def test_semantic_runtime_oom_retries_without_losing_or_double_blending_patches(self):
         source = Path(__file__).resolve().parents[1] / 'sknext/run/semantic_workflow.py'
@@ -117,14 +162,14 @@ class InferenceAutoBatchTests(unittest.TestCase):
         model = Model()
         model._sknext_inference_batch = ('key', 4)
         raw = np.arange(7, dtype=np.float32).reshape(1, 1, 1, 7)
-        cfg = {'INFER.AUTO_BATCH_SIZE': True}
+        cfg = {'INFER': {'AUTO_BATCH_SIZE': True}}
         with patch('sknext.utils.parallel.resolve_inference_batch',
                    side_effect=lambda *args, **kwargs: model._sknext_inference_batch[1]), \
                 patch('torch.cuda.empty_cache'):
             result = ns['_predict_block'](model, raw, cfg, torch.device('cpu'), ['a'], False)
             np.testing.assert_allclose(result, torch.sigmoid(torch.from_numpy(raw)).numpy()
                                        * (raw != 0), rtol=1e-6)
-            self.assertEqual(model.calls, [3, 1, 2, 2, 1])
+            self.assertEqual(model.calls, [3, 2, 1, 1, 1, 2, 1])
             self.assertEqual(model._sknext_inference_batch, ('key', 2))
             model.calls.clear()
             ns['_predict_block'](model, raw, cfg, torch.device('cpu'), ['a'], False)
@@ -171,6 +216,7 @@ class InferenceAutoBatchTests(unittest.TestCase):
             peak[0] = batch // 2 * 100
         fork = torch.random.fork_rng
         with ExitStack() as stack:
+            stack.enter_context(patch('torch.cuda.get_device_name', return_value='test GPU'))
             for name in ('empty_cache', 'reset_peak_memory_stats', 'synchronize'):
                 stack.enter_context(patch('torch.cuda.' + name))
             stack.enter_context(patch('torch.cuda.memory_allocated', return_value=0))

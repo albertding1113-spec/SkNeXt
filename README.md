@@ -139,12 +139,15 @@ and reuses it for subsequent blocks and input files. The DataParallel fallback
 checks every participating GPU. Semantic probes honor `INFER.AMP`; instance/mixed
 and SR probes use FP32, matching their inference paths. Resumed inference probes
 again because available GPU memory may have changed. The budget covers GPU
-forward/output allocations, not CPU block buffers, and cannot prevent later OOMs
-if memory use changes. Semantic inference with automatic sizing catches runtime
-CUDA OOMs, halves the failed patch batch, and retries those patches before blending
-their output. The worker retains the reduced batch for subsequent blocks. An OOM
-at one patch still fails; reduce the patch/model size or free GPU memory in that
-case. Training and inference auto-sizing switches are independent.
+forward and output allocations. Before blending the first real batch of each
+length, the worker compares every patch prediction with a separate batch-size-1
+forward pass, starting with the last patch. This includes short batches at block
+boundaries and batches shortened by empty-patch skipping. Each successful check
+is logged as `verified batch=N` and reused by that worker. A mismatch or CUDA
+OOM discards the failed predictions and retries with a smaller batch. A failed
+short tail can be split while retaining a larger verified batch for full blocks.
+An OOM at batch size 1 still fails. Start a fresh output when replacing an
+older automatic run so completed blocks are recomputed with validation.
 
 For example:
 
@@ -335,16 +338,22 @@ Instance/mixed training recreates `train.ome.zarr` beside the training raw direc
 `val.ome.zarr` beside the validation raw directory. These contain `raw` and
 `label` arrays in **NCZYX** order. Existing generated stores at those paths are
 replaced when training starts by default. Set `TRAIN.REUSE_PATCH_STORES: true`
-to reuse each existing store and convert only missing stores. This option is
+to reuse compatible stores and convert missing or outdated stores. This option is
 independent of `MODEL.LOAD_CHECKPOINT` and `TRAIN.RESUME` and applies to
-instance/mixed training and SR training. SR reuses `train_sr_patches.zarr` and
+all three training workflows (instance/mixed, semantic, and SR).
+Semantic training uses `train_semantic_patches.zarr` and `val_semantic_patches.zarr`
+beside the respective raw directories. SR reuses `train_sr_patches.zarr` and
 `val_sr_patches.zarr` in the run output directory, checking paired array shapes
 and normalization metadata first; invalid stores raise an error requesting a
 rebuild. Concurrent SR jobs must use separate output directories.
-For instance/mixed training, source TIFF directories are still scanned for training
-metadata. Reused stores are not checked for changes to source data or conversion
-settings; set this option back to `false` after changing data, patch size,
-channels, preprocessing, overlap, padding, or patch filtering.
+For all three workflows, each training start checks source TIFF paths, sizes,
+and modification times, plus the conversion settings used by that workflow:
+patch size, channels, preprocessing, overlap, padding, and patch filtering for
+segmentation; patch size, channels, overlap, scale, GT rescaling, and intensity
+ranges for SR. Only the affected split is rebuilt. Older stores
+without a completion manifest rebuild once. Checks do not run during training
+and do not hash image contents; force regeneration with `false` if an edit
+preserves both file size and modification time.
 
 Training and validation TIFF conversion for instance/mixed and semantic tasks
 prepares patches with multiple CPU processes by default (up to eight available
@@ -355,6 +364,31 @@ Zarr in source order; at most two cropped patches per worker are queued, rather
 than copying full source volumes to every process. Lower the count if memory
 is limited. TIFF loading, filtering, and Zarr writes remain serial, so speedup
 depends on label complexity and storage throughput. Reused stores skip conversion.
+
+### Preview a region of an OME-Zarr or Imaris volume
+
+Set `DATA.INFER.REGION_ZYX` to three zero-based voxel ranges in the input's
+resolution level 0. Give each range as `[start, stop]` in Z, Y, X order. The
+start is included and the stop is excluded.
+
+```yaml
+DATA:
+  INFER:
+    REGION_ZYX: [[32, 48], [100, 356], [200, 456]]
+    GT_PATH: ./preview.ome.zarr
+```
+
+This run reads the selected 16 × 256 × 256 voxels and writes a cropped output.
+Output voxel `[0, 0, 0]` corresponds to input voxel `[32, 100, 200]`. Each
+output store records the input bounds in its `sknext_source_region_zyx` root
+attribute. Block halos stop at the crop edges. SWC coordinates stay in the
+original image frame. Super-resolution computes its automatic intensity range
+within the crop and scales its Y and X output dimensions as usual.
+
+Set `REGION_ZYX: []` or omit the key to infer the whole volume. Use a fresh
+output path when switching regions or moving from a preview to the full image.
+For instance/mixed inference with the same run ID, also choose a separate
+`DATA.INFER.INFER_LOG` directory for the preview.
 
 ### Instance/mixed inference
 
@@ -855,13 +889,34 @@ samples between the minimum and 1st percentile in each channel. The default is
 `[0.0, 0.05]` (minimum to 5th percentile). Lower it to simulate darker missing
 signal. It does not change the spatial size of the cut-out region.
 
-During inference, all workflows automatically replace zeros in uint8/uint16
-inputs with the 1st percentile of non-zero values in the same channel, before
-clipping, normalization, and padding. Segmentation and semantic workflows
-estimate this per patch; restoration estimates it per loaded block. Fractional
-percentile values are retained in float32. Entirely empty channels stay zero,
-float inputs are unchanged, and source files are never modified. Resume metadata
-records this policy to prevent mixing predictions from different preprocessing.
+All inference workflows support `INFER.ZERO_FILL_MODE` for uint8 and uint16
+inputs. To enable reflection in an inference YAML, set
+
+```yaml
+INFER:
+  ZERO_FILL_MODE: reflect
+```
+
+With `reflect`, each raw patch is filled independently per channel before
+normalization. Empty planes along Z, Y, or X are mirrored from the adjacent
+imaged planes. Interior slabs are split between their two faces. For irregular
+gaps or a mirrored coordinate that also contains zero, the fill copies the
+nearest original nonzero voxel in 3D voxel coordinates. An entirely empty
+patch channel stays zero.
+
+The default, `percentile`, fills zeros with the channel's first nonzero-value
+percentile, computed per patch for segmentation and per loaded block for
+restoration. Fractional percentiles are retained in float32. Both modes operate
+on model inputs only and skip floating-point data. Resume metadata records the
+mode, so switching modes requires a fresh prediction.
+
+`INFER.MASK_ZERO_OUTPUT` defaults to `true` for both fill modes. On uint8
+and uint16 inputs, segmentation saves zero probability and background labels
+where every selected input channel was originally zero, including isolated
+zero voxels. Restoration masks each channel separately and clears the entire
+upscaled area corresponding to each zero input voxel. Set this option to
+`false` to keep predictions in these regions or to resume an older unmasked
+run. To generate masked results for an existing run, use a fresh output path.
 
 ## Training progress, memory, and logs
 
@@ -1097,6 +1152,11 @@ Exports include `data.tif`, `data.json`, and `data.swc` grouped by input channel
 and skeleton index. `subregion` can restrict association to SWC compartment
 labels such as soma (1), axon (2), basal dendrite (3), or apical dendrite (4).
 This workflow is separate from the GUI's training/inference selector.
+
+Pass `region_zyx=cfg.DATA.INFER.REGION_ZYX` to use the same preview bounds
+for component export. When the input is a cropped SkNeXt segmentation, the
+workflow reads its saved offset so the SWCs and exported object coordinates
+stay in the original image frame.
 
 Input volumes use CZYX axes, and SWC coordinates must already be in the same
 voxel coordinate system. Values >= 1 are treated as binary foreground: touching

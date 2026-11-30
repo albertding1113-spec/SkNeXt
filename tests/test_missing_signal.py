@@ -9,6 +9,42 @@ from sknext.data.preprocessing import fill_inference_zeros
 
 
 class MissingSignalTests(unittest.TestCase):
+    def test_reflects_rectangular_margins_including_corners(self):
+        pad = ((1, 3), (2, 1), (4, 1))
+        core = np.arange(1, 13).reshape(2, 3, 2)
+        for dtype in (np.uint8, np.uint16, '>u2'):
+            raw = np.stack([np.pad(core, pad), np.pad(core + 20, pad)]).astype(dtype)
+            original = raw.copy()
+            filled = fill_inference_zeros(raw, 'reflect')
+            self.assertEqual(filled.dtype, raw.dtype)
+            for i in range(2):
+                np.testing.assert_array_equal(filled[i], np.pad(core + 20*i, pad, mode='reflect'))
+            np.testing.assert_array_equal(raw, original)
+
+    def test_reflect_interior_slab_and_singleton_run(self):
+        raw = np.array([11, 12, 13, 0, 0, 0, 90, 0, 0], dtype=np.uint16).reshape(1, 1, 1, -1)
+        np.testing.assert_array_equal(fill_inference_zeros(raw, 'reflect').ravel(),
+                                      [11, 12, 13, 12, 11, 90, 90, 90, 90])
+
+    def test_irregular_holes_use_nearest_original_voxel_per_channel(self):
+        raw = np.arange(1, 81, dtype=np.uint16).reshape(2, 2, 4, 5)
+        raw[0, :, 1:3, 1:3] = 0
+        raw[0, 0, 2, 3] = 0
+        raw[1] = 0
+        filled = fill_inference_zeros(raw, 'reflect')
+        valid = np.argwhere(raw[0] != 0)
+        for point in np.argwhere(raw[0] == 0):
+            distances = np.sum((valid - point)**2, axis=1)
+            closest = valid[distances == distances.min()]
+            self.assertIn(filled[0][tuple(point)], raw[0][tuple(closest.T)])
+        np.testing.assert_array_equal(filled[raw != 0], raw[raw != 0])
+        self.assertFalse(filled[1].any())
+        for dtype in (np.float32, np.int16, np.uint32):
+            other = raw.astype(dtype)
+            self.assertIs(fill_inference_zeros(other, 'reflect'), other)
+        with self.assertRaisesRegex(ValueError, 'INFER.ZERO_FILL_MODE'):
+            fill_inference_zeros(raw, 'typo')
+
     def test_fill_nonzero_percentile_per_channel_without_mutation(self):
         for dtype in (np.uint8, np.uint16, '>u2'):
             raw = np.array([[[[0, 10, 20, 30]]], [[[0, 100, 200, 0]]]], dtype=dtype)

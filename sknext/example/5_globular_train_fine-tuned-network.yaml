@@ -20,6 +20,7 @@ DATA:
         PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/globular_val/raw'
         GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/globular_val/label'
     INFER:
+        REGION_ZYX: []  # Full volume, or e.g. [[32, 48], [100, 356], [200, 456]] (stops excluded).
         PATH: '/HWFS/zhaohu_lab/dingjiayi/data/260601_TEEX_whole_brain/260822_x10000-38000y65000-120000z7000-16000/channel1/260822_x10000-38000y65000-120000z7000-16000_channel1.ims'
         GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/260601_TEEX_whole_brain/260822_x10000-38000y65000-120000z7000-16000/channel1/260822_x10000-38000y65000-120000z7000-16000_channel1.ome.zarr'
         CHANNEL: [0]

@@ -14,9 +14,10 @@ DATA:
     NORMALIZATION:
         TYPE: "zero_mean_unit_variance"
     INFER:
-        PATH: '/HWFS/zhaohu_lab/dingjiayi/data/260823_RPL10a-mBaoJin_mScalet3H/261029_X5000-27000_Y10000-52000_z1000-4000/261029_X5000-27000_Y10000-52000_z1000-4000.ims'
-        GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/260823_RPL10a-mBaoJin_mScalet3H/261029_X5000-27000_Y10000-52000_z1000-4000/261029_X5000-27000_Y10000-52000_z1000-4000_reconstructed_ribo.ome.zarr'
-        CHANNEL: [0]
+        REGION_ZYX: []  # Full volume, or e.g. [[32, 48], [100, 356], [200, 456]] (stops excluded).
+        PATH: '/HWFS/zhaohu_lab/dingjiayi/data/260928_ER-mBaoJin_mito-mScarlet3H/261029_X18000-51000_Y9000-41000_Z1500-5000/261029_X18000-51000_Y9000-41000_Z1500-5000.ims'
+        GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/260928_ER-mBaoJin_mito-mScarlet3H/261029_X18000-51000_Y9000-41000_Z1500-5000/261029_X18000-51000_Y9000-41000_Z1500-5000_mito_.ome.zarr'
+        CHANNEL: [1]
 
 MODEL:
     ARCHITECTURE: "unext_v2"
@@ -29,6 +30,7 @@ TRAIN:
 
 INFER:
     ENABLE: True
+    ZERO_FILL_MODE: "percentile"  # Set to "reflect" for reflection with nearest-voxel fallback.
     THRESHOLD: 0.5
     AUTO_BATCH_SIZE: True
 

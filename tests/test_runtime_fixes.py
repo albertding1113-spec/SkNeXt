@@ -213,6 +213,7 @@ class RuntimeFixTests(unittest.TestCase):
                 def __enter__(self): return self
                 def __exit__(self, *args): pass
                 def __setitem__(self, key, value): pass
+                def build_pyramid(self, **kwargs): pass
             ZarrIOManager = Writer
             with tempfile.TemporaryDirectory() as folder:
                 base = Path(folder)
@@ -230,6 +231,8 @@ class RuntimeFixTests(unittest.TestCase):
                 for section, values in (
                     ("DATA", {"NORMALIZATION": {"TYPE": "zero_mean_unit_variance"}}),
                     ("INFER", {"SKIP_ZERO_PATCHES": False}),
+                    ("INFER", {"ZERO_FILL_MODE": "reflect"}),
+                    ("INFER", {"AUTO_BATCH_SIZE": True}),
                 ):
                     changed = copy.deepcopy(cfg)
                     changed.setdefault(section, {}).update(values)

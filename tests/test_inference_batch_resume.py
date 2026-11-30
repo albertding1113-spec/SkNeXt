@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from sknext.data.preprocessing import zero_fill_policy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,22 +92,33 @@ class InferenceBatchResumeTests(unittest.TestCase):
                 raw_all_blocks=True, output_channel_names=['S.ER'])
             build = ns['_build_infer_manifest']
             original = build(workflow)
+            self.assertEqual(original['zero_fill_policy'], 'uint8_uint16_nonzero_p1_per_patch_v1')
+            cfg.INFER.ZERO_FILL_MODE = 'reflect'
+            self.assertNotEqual(build(workflow), original)
+            cfg.INFER.ZERO_FILL_MODE = 'percentile'
             cfg.TRAIN.BATCH_SIZE = workflow.batch_size = 8
             self.assertEqual(build(workflow), original)
             workflow.infer_padding = [0, 0, 0]
             self.assertNotEqual(build(workflow), original)
+            workflow.infer_reader.region_zyx = [[1, 9], [2, 18], [3, 19]]
+            first_region = build(workflow)
+            workflow.infer_reader.region_zyx = [[0, 8], [2, 18], [3, 19]]
+            self.assertNotEqual(build(workflow), first_region)
 
     def test_sr_manifest_ignores_batch_size(self):
         node = method('sknext/run/restoration_workflow.py', 'RestorationWorkflow', '_infer_one')
         # Execute the production manifest construction without opening a volume or model.
-        assignments = [n for n in ast.walk(node) if isinstance(n, ast.Assign)
-                       and any(isinstance(t, ast.Name) and t.id in {'manifest_args', 'manifest'}
-                               for t in n.targets)]
-        code = compile(ast.Module(body=assignments, type_ignores=[]), 'sr_manifest', 'exec')
+        body = next(n.body for n in node.body if isinstance(n, ast.Try))
+        def assignment_to(name):
+            return next(i for i, n in enumerate(body) if isinstance(n, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == name for t in n.targets))
+        statements = body[assignment_to('manifest_args'):assignment_to('manifest') + 1]
+        code = compile(ast.Module(body=statements, type_ignores=[]), 'sr_manifest', 'exec')
         cfg = SimpleNamespace(TRAIN=SimpleNamespace(BATCH_SIZE=1),
                               SR=SimpleNamespace(RAW_RANGE=[], GT_RANGE=[], OUTPUT_CLIP=True))
         workflow = SimpleNamespace(cfg=cfg, scale=2, patch=[4, 8, 8])
-        ns = dict(self=workflow, source=ROOT / 'source.ims', ckpt=ROOT / 'weights.pth',
+        ns = dict(self=workflow, zero_fill_policy=zero_fill_policy,
+                  reader=SimpleNamespace(), source=ROOT / 'source.ims', ckpt=ROOT / 'weights.pth',
                   stat=SimpleNamespace(st_size=100, st_mtime_ns=1),
                   ckptstat=SimpleNamespace(st_size=200, st_mtime_ns=2),
                   input_bounds=(0., 1.), physical_ch=[0], shape=(8, 16, 16),
@@ -114,6 +126,11 @@ class InferenceBatchResumeTests(unittest.TestCase):
                   geometry={'block_size': (8, 16, 16), 'overlap': (0, 0, 0)}, hashlib=hashlib, json=json)
         exec(code, ns)
         original = ns['manifest']
+        self.assertEqual(ns['manifest_args']['zero_fill_policy'], 'uint8_uint16_nonzero_p1_per_block_v1')
+        cfg.INFER = SimpleNamespace(ZERO_FILL_MODE='reflect')
+        exec(code, ns)
+        self.assertNotEqual(ns['manifest'], original)
+        cfg.INFER.ZERO_FILL_MODE = 'percentile'
         cfg.TRAIN.BATCH_SIZE = 8
         exec(code, ns)
         self.assertEqual(ns['manifest'], original)
@@ -124,6 +141,12 @@ class InferenceBatchResumeTests(unittest.TestCase):
         ns['padding'] = (0, 0, 0)
         exec(code, ns)
         self.assertNotEqual(ns['manifest'], original)
+        ns['reader'].region_zyx = [[1, 9], [2, 18], [3, 19]]
+        exec(code, ns)
+        first_region = ns['manifest']
+        ns['reader'].region_zyx[0] = [0, 8]
+        exec(code, ns)
+        self.assertNotEqual(ns['manifest'], first_region)
 
 
 if __name__ == '__main__':

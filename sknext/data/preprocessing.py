@@ -2,14 +2,62 @@ from typing import Literal
 import numpy as np
 
 
-def fill_inference_zeros(img: np.ndarray) -> np.ndarray:
-    """Fill uint8/uint16 CZYX input zeros with each channel's nonzero P1.
+def _reflection_indices(occupied: np.ndarray) -> np.ndarray:
+    """Mirror empty planes from the nearer adjacent run of occupied planes."""
+    indices = np.arange(len(occupied))
+    if occupied.all():
+        return indices
+    edges = np.flatnonzero(np.diff(occupied, prepend=False, append=False))
+    starts, stops = edges[::2], edges[1::2]  # half-open nonempty runs
+    # Split each interior gap between its two faces. The lower face wins ties.
+    splits = (stops[:-1] + starts[1:] + 1) // 2
+    bounds = [0, *splits, len(occupied)]
+    for start, stop, low, high in zip(starts, stops, bounds, bounds[1:]):
+        indices[low:high] = np.pad(np.arange(start, stop),
+                                   (start - low, high - stop), mode="reflect")
+    return indices
+
+
+def _reflect_zero_regions(channel: np.ndarray, zeros: np.ndarray) -> np.ndarray:
+    """Reflect across axis-aligned empty slabs and fill other holes from real data."""
+    axes = tuple(range(channel.ndim))
+    maps = [_reflection_indices(~zeros.all(axis=tuple(i for i in axes if i != axis)))
+            for axis in axes]
+    filled = channel[np.ix_(*maps)]
+    missing = filled == 0
+    if missing.any():
+        from scipy.ndimage import distance_transform_edt
+        nearest = distance_transform_edt(zeros, return_distances=False, return_indices=True)
+        filled[missing] = channel[tuple(index[missing] for index in nearest)]
+    return filled
+
+
+def zero_fill_policy(mode: str, percentile_scope: str = "patch") -> str:
+    """Identify the preprocessing used by a resumable prediction."""
+    if mode == "percentile":
+        return f"uint8_uint16_nonzero_p1_per_{percentile_scope}_v1"
+    if mode == "reflect":
+        return "uint8_uint16_reflect_nearest_per_patch_v1"
+    raise ValueError("INFER.ZERO_FILL_MODE must be 'percentile' or 'reflect'")
+
+
+def inference_zero_mask(raw: np.ndarray, enabled: bool, *, per_channel: bool = False):
+    """Mark missing uint8/uint16 voxels in original CZYX input coordinates."""
+    if not enabled or raw.dtype.kind != "u" or raw.dtype.itemsize not in (1, 2):
+        return None
+    missing = raw == 0 if per_channel else ~np.any(raw, axis=0)
+    return missing if missing.any() else None
+
+
+def fill_inference_zeros(img: np.ndarray, mode: str = "percentile") -> np.ndarray:
+    """Fill uint8/uint16 CZYX zeros independently in each channel.
 
     Statistics use the current inference patch/block before normalization.
     Empty channels stay zero. Float inputs and other integer types are unchanged.
-    Return float32 for filled inputs to retain fractional percentile values;
-    never modify the source array.
+    Reflection copies original voxel values and preserves dtype. Percentile fill
+    returns float32 to retain fractional values. Both leave the source intact.
     """
+    zero_fill_policy(mode)
     if img.dtype.kind != "u" or img.dtype.itemsize not in (1, 2):
         return img
     result = None
@@ -18,8 +66,11 @@ def fill_inference_zeros(img: np.ndarray) -> np.ndarray:
         if not zeros.any() or zeros.all():
             continue
         if result is None:
-            result = img.astype(np.float32)
-        result[channel_index][zeros] = np.percentile(channel[~zeros], 1)
+            result = img.copy() if mode == "reflect" else img.astype(np.float32)
+        if mode == "reflect":
+            result[channel_index] = _reflect_zero_regions(channel, zeros)
+        else:
+            result[channel_index][zeros] = np.percentile(channel[~zeros], 1)
     return img if result is None else result
 
 

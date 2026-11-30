@@ -96,7 +96,9 @@ def _predict_impl(task):
                 rt['reader'].close()
             if rt['workflow'] == 'semantic':
                 from sknext.run.semantic_workflow import _input_reader
-                rt['reader'], rt['channels'] = _input_reader(Path(source), list(cfg['DATA']['INFER']['CHANNEL']))
+                rt['reader'], rt['channels'] = _input_reader(
+                    Path(source), list(cfg['DATA']['INFER']['CHANNEL']),
+                    cfgvalue(cfg, 'DATA.INFER.REGION_ZYX', []))
             else:
                 rt['reader'] = runner._open_reader(Path(source))
             rt['source'] = source

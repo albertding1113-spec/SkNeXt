@@ -33,6 +33,7 @@ DATA:
         PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/instance_val/raw'
         GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/instance_val/label'
     INFER:
+        REGION_ZYX: []  # Full volume, or e.g. [[32, 48], [100, 356], [200, 456]] (stops excluded).
         PATH: ''
         GT_PATH: ''
         CHANNEL: [0]
@@ -61,10 +62,11 @@ MODEL:
 TRAIN:
     ENABLE: True
     RESUME: False
+    AUTO_BATCH_SIZE: True
+    AMP: False
     OPTIMIZER: "ADAMW"
     LR: 1.E-4
-    BATCH_SIZE: 16
-    EPOCHS: 400
+    EPOCHS: 200
     PATIENCE: 100
     LR_SCHEDULER:
         NAME: "warmupcosine"

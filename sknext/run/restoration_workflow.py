@@ -32,6 +32,8 @@ from zarr.codecs import BloscCodec
 from sknext.data.imageIO import get_tif_path_in_folder, read_one_3D_tif, patch_coordinates_iter
 from sknext.data.augmentor import PairedAugmentor
 from sknext.data.datasetIO import IMSReader, ZarrIOManager, detect_path_type
+from sknext.data.inference_region import select_inference_region
+from sknext.data.preprocessing import zero_fill_policy
 from sknext.model.unext_v2 import U_NeXt_V2
 from sknext.utils.parallel import model_state_dict
 from sknext.utils.execution import (prepare_once, make_loader, set_epoch, primary,
@@ -41,6 +43,8 @@ from sknext.utils.checkpoint import read_checkpoint, load_model_weights
 from sknext.utils.model_info import print_cuda_memory, print_model_parameters
 from sknext.utils.progress import loss_log_steps, log_message
 from sknext.utils.training_charts import TrainingLossChart
+from sknext.utils.patch_cache import (MANIFEST_NAME, patch_manifest,
+                                      patch_store_matches, write_patch_manifest)
 
 
 def sr_infer_geometry(cfg) -> dict[str, tuple[int, int, int]]:
@@ -237,7 +241,8 @@ def align_sr_gt(raw: np.ndarray, gt: np.ndarray, scale: int,
         for c in range(gt.shape[0])], axis=0)
 
 
-def crop_padded(img: np.ndarray, start: Sequence[int], patch: Sequence[int]) -> np.ndarray:
+def crop_padded(img: np.ndarray, start: Sequence[int], patch: Sequence[int],
+                *, reflect_zeros: bool = False) -> np.ndarray:
     """Read a fixed CZYX patch, reflecting beyond image boundaries safely."""
     shape = np.asarray(img.shape[-3:], dtype=int)
     start = np.asarray(start, dtype=int)
@@ -246,6 +251,9 @@ def crop_padded(img: np.ndarray, start: Sequence[int], patch: Sequence[int]) -> 
     high = np.minimum(stop, shape)
     slices = (slice(None),) + tuple(slice(int(a), int(b)) for a, b in zip(low, high))
     cut = np.asarray(img[slices])
+    if reflect_zeros:
+        from sknext.data.preprocessing import fill_inference_zeros
+        cut = fill_inference_zeros(cut, "reflect")
     pad = [(0, 0)] + [(int(a), int(b)) for a, b in
                       zip(low - start, stop - high)]
     if any(a or b for a, b in pad):
@@ -294,15 +302,25 @@ def validate_sr_patch_store(path, cfg=None):
 def make_sr_patch_store(cfg, part: str, output: Path) -> Path:
     """Produce paired Zarr v3 NCZYX arrays with distinct raw/GT spatial shapes."""
     scale = validate_sr(cfg)
-    if bool(getattr(getattr(cfg, "TRAIN", None), "REUSE_PATCH_STORES", False)) and output.exists():
-        validate_sr_patch_store(output, cfg)
-        log_message(f"[SR] {part}: reusing paired patches from {output}")
-        return output
     patch = tuple(int(v) for v in cfg.DATA.PATCH_SIZE[:3])
     channels = int(cfg.DATA.PATCH_SIZE[-1])
     folder = getattr(cfg.DATA, part)
     pairs = pair_sr_tiffs(folder.PATH, folder.GT_PATH)
     coords_overlap = _overlap_voxels(folder.OVERLAP, patch)
+    manifest = patch_manifest(
+        [raw for raw, gt in pairs], {'SR': [gt for raw, gt in pairs]},
+        task='SR', patch_size=patch, channels=channels,
+        overlap=coords_overlap, scale=scale, rescale_gt=bool(cfg.SR.RESCALE_GT),
+        raw_range=list(cfg.SR.RAW_RANGE), gt_range=list(cfg.SR.GT_RANGE),
+        normalization='per_image_minmax_v1')
+    if (bool(getattr(getattr(cfg, "TRAIN", None), "REUSE_PATCH_STORES", False))
+            and output.is_dir() and patch_store_matches(output, manifest)):
+        validate_sr_patch_store(output, cfg)
+        log_message(f"[SR] {part}: reusing paired patches from {output}")
+        return output
+    log_message(f"[SR] {part}: rebuilding patches (reuse disabled, missing store, "
+                f"or changed/untracked inputs): {output}")
+    (output / MANIFEST_NAME).unlink(missing_ok=True)
     if output.exists():
         import shutil
         shutil.rmtree(output)
@@ -353,6 +371,7 @@ def make_sr_patch_store(cfg, part: str, output: Path) -> Path:
                             "gt_range": list(cfg.SR.GT_RANGE)}
     if count == 0:
         raise ValueError(f"No SR patches written to {output}")
+    write_patch_manifest(output, manifest)
     log_message(f"[SR] {part}: wrote {count} paired patches to {output}", flush=True)
     return output
 
@@ -728,13 +747,16 @@ class RestorationWorkflow:
 
     def _open_reader(self, path):
         if path.suffix.lower() in (".tif", ".tiff"):
-            return _TiffReader(path)
-        kind = detect_path_type(path)
-        if kind == "zarr":
-            return ZarrIOManager(path, mode="r")
-        if kind == "ims":
-            return IMSReader(path)
-        raise ValueError(f"Unsupported SR input {path} ({kind})")
+            reader = _TiffReader(path)
+        else:
+            kind = detect_path_type(path)
+            if kind == "zarr":
+                reader = ZarrIOManager(path, mode="r")
+            elif kind == "ims":
+                reader = IMSReader(path)
+            else:
+                raise ValueError(f"Unsupported SR input {path} ({kind})")
+        return select_inference_region(reader, self.cfg.DATA.INFER.REGION_ZYX)
 
     @staticmethod
     def _write_infer_progress(path: Path, manifest: str, done: int, total: int):
@@ -749,7 +771,7 @@ class RestorationWorkflow:
 
     @torch.no_grad()
     def _predict_sr_block(self, model, reader, core_lo, core_hi, input_bounds, geometry):
-        from sknext.data.preprocessing import fill_inference_zeros
+        from sknext.data.preprocessing import fill_inference_zeros, inference_zero_mask
         core_lo, core_hi = np.asarray(core_lo), np.asarray(core_hi)
         core_size = core_hi - core_lo
         shape = tuple(map(int, reader.shape[-3:]))
@@ -767,9 +789,20 @@ class RestorationWorkflow:
                                    int(read_lo[1]):int(read_hi[1]),
                                    int(read_lo[2]):int(read_hi[2])])
             for ch in physical_ch], axis=0)
-        block = fill_inference_zeros(block)
-        block = (np.zeros_like(block, dtype=np.float32) if input_bounds[0] == input_bounds[1]
-                 else normalize_intensity(block, input_bounds, "inference raw"))
+        mode = getattr(getattr(self.cfg, "INFER", None), "ZERO_FILL_MODE", "percentile")
+        core_slices = tuple(slice(lo, hi) for lo, hi in zip(core_lo - read_lo, core_hi - read_lo))
+        missing = inference_zero_mask(block[(slice(None), *core_slices)],
+                                      getattr(getattr(self.cfg, "INFER", None), "MASK_ZERO_OUTPUT", True),
+                                      per_channel=True)
+        reflect_patches = mode == "reflect" and block.dtype.kind == "u" and block.dtype.itemsize in (1, 2)
+
+        def normalize(raw):
+            if input_bounds[0] == input_bounds[1]:
+                return np.zeros_like(raw, dtype=np.float32)
+            return normalize_intensity(raw, input_bounds, "inference raw")
+
+        if not reflect_patches:
+            block = normalize(fill_inference_zeros(block, mode))
         hr_size = tuple(int(n * f) for n, f in zip(core_size, factor))
         # A block buffer permits exactly ONE write to the output
         # store per central block, rather than one write per patch.
@@ -829,7 +862,9 @@ class RestorationWorkflow:
                     valid = np.minimum(patch_central, core_size - local)
                     global_start = core_lo + local - padding
                     patch_start_in_block = global_start - read_lo
-                    raw_patch = crop_padded(block, patch_start_in_block, self.patch)
+                    raw_patch = crop_padded(block, patch_start_in_block, self.patch, reflect_zeros=reflect_patches)
+                    if reflect_patches:
+                        raw_patch = normalize(raw_patch)
                     pending.append((raw_patch, local, valid))
                     if len(pending) >= batch_size:
                         flush_patches()
@@ -839,6 +874,11 @@ class RestorationWorkflow:
         restored /= weight_sum[None]
         if bool(self.cfg.SR.OUTPUT_CLIP):
             np.clip(restored, 0., 1., out=restored)
+        if missing is not None:
+            # Broadcast each LR mask voxel over its matching HR footprint.
+            z, y, x = core_size
+            hr_pixels = restored.reshape(self.ch, z, y, self.scale, x, self.scale)
+            np.copyto(hr_pixels, 0, where=missing[:, :, :, None, :, None])
         return restored
 
     def _infer_one(self, model, source: Path, pool=None):
@@ -881,7 +921,8 @@ class RestorationWorkflow:
                 "version": 4, "source": str(source.resolve()),
                 "normalization_policy": "per_image_minmax_v1",
                 "input_image_range": list(input_bounds),
-                "zero_fill_policy": "uint8_uint16_nonzero_p1_per_block_v1",
+                "zero_fill_policy": zero_fill_policy(
+                    getattr(getattr(self.cfg, "INFER", None), "ZERO_FILL_MODE", "percentile"), "block"),
                 "source_stat": [stat.st_size, stat.st_mtime_ns],
                 "checkpoint": str(ckpt.resolve()),
                 "checkpoint_stat": [ckptstat.st_size, ckptstat.st_mtime_ns],
@@ -894,6 +935,12 @@ class RestorationWorkflow:
                 "gt_range": list(self.cfg.SR.GT_RANGE),
                 "clip": bool(self.cfg.SR.OUTPUT_CLIP),
             }
+            if getattr(getattr(self.cfg, "INFER", None), "MASK_ZERO_OUTPUT", True):
+                manifest_args["mask_zero_output"] = True
+            if getattr(getattr(self.cfg, "INFER", None), "AUTO_BATCH_SIZE", False):
+                manifest_args["auto_batch_validation"] = "single_patch_v1"
+            if hasattr(reader, "region_zyx"):
+                manifest_args["region_zyx"] = reader.region_zyx
             manifest = hashlib.sha256(json.dumps(manifest_args, sort_keys=True).encode()).hexdigest()
             resume = bool(self.cfg.SR.INFER.RESUME)
             overwrite = bool(self.cfg.SR.INFER.OVERWRITE)
@@ -934,6 +981,8 @@ class RestorationWorkflow:
                                     channel_names=[f"SR_{i}" for i in range(self.ch)])
                 out.root.attrs["sknext_normalization"] = {
                     "policy": "per_image_minmax_v1", "input_image_range": list(input_bounds)}
+                if hasattr(reader, "region_zyx"):
+                    out.root.attrs["sknext_source_region_zyx"] = reader.region_zyx
                 self._write_infer_progress(log_path, manifest, 0, total)
             if done == total:
                 log_message(f"[SR] already completed: {out_path}", flush=True)

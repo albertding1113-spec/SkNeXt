@@ -173,6 +173,10 @@ def determine_inference_batch_size(model, shape, device, *, workflow, amp=False,
     index = device.index if device.index is not None else torch.cuda.current_device()
     devices = list(getattr(model, 'device_ids', [])) or [index]
     count = len(devices)
+    hardware = ', '.join(f'{gpu}: {torch.cuda.get_device_name(gpu)}' for gpu in devices)
+    log_message(f'[AUTO INFER BATCH] GPU {hardware}; PyTorch={torch.__version__}, '
+                f'CUDA={torch.version.cuda}, cuDNN={torch.backends.cudnn.version()}, AMP={amp}',
+                flush=True)
     was_training = model.training
     model.eval()
     try:
@@ -206,5 +210,6 @@ def determine_inference_batch_size(model, shape, device, *, workflow, amp=False,
         raise RuntimeError('Automatic inference batch sizing: even one patch per GPU exceeds '
                            'the memory budget. Reduce DATA.PATCH_SIZE or free GPU memory.')
     batch = local * count
-    log_message(f'Automatic inference batch size: process={batch}, per GPU={local}', flush=True)
+    log_message(f'[AUTO INFER BATCH] memory probe candidate: process={batch}, per GPU={local}; '
+                'checking predictions on first use', flush=True)
     return batch

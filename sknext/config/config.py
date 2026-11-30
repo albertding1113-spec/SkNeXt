@@ -190,6 +190,9 @@ class SkNeXt_Config:
         # Semantic-only context halo; empty selects half the spatial patch.
         _C.DATA.INFER.HALO = []
         _C.DATA.INFER.PATH = "./raw/"
+        # Level-0 input voxel ranges [[z0,z1], [y0,y1], [x0,x1]], stop exclusive.
+        # Empty selects the full image. Outputs are cropped to the selected region.
+        _C.DATA.INFER.REGION_ZYX = []
         _C.DATA.INFER.GT_PATH = "./label/"
         # Optional output path for float32 model probability maps.
         # Empty string: create a sibling of the uint16 result, with '_raw' suffix.
@@ -383,8 +386,9 @@ class SkNeXt_Config:
         # True: exact epoch-boundary resume from *_latest.pth, including optimizer,
         # scheduler, RNG states and early-stopping status. False: start a new run.
         _C.TRAIN.RESUME = False
-        # Instance/mixed and SR training: reuse existing converted patch stores.
-        # Missing stores are generated. Disable after changing data or preprocessing.
+        # All three training workflows: reuse unchanged converted patch stores.
+        # Stores rebuild automatically when source file paths, sizes,
+        # mtimes or conversion settings change. Legacy stores rebuild once.
         _C.TRAIN.REUSE_PATCH_STORES = False
         # Optimizer. Options: "SGD", "ADAM" or "ADAMW"
         _C.TRAIN.OPTIMIZER = "ADAMW"
@@ -398,7 +402,7 @@ class SkNeXt_Config:
         _C.TRAIN.BATCH_SIZE = 2
         # All training workflows: probe CUDA memory instead of manual sizing.
         _C.TRAIN.AUTO_BATCH_SIZE = False
-        _C.TRAIN.AUTO_BATCH_MAX_PER_GPU = 96
+        _C.TRAIN.AUTO_BATCH_MAX_PER_GPU = 64
         _C.TRAIN.AUTO_BATCH_MEMORY_FRACTION = 0.75
         # Number of epochs to train the model
         _C.TRAIN.EPOCHS = 1000
@@ -421,12 +425,14 @@ class SkNeXt_Config:
         # Export semantic-only sigmoid probabilities as float32 in [0, 1].
         _C.INFER.SAVE_PROBABILITIES = False
         _C.INFER.SKIP_ZERO_PATCHES = True
+        _C.INFER.ZERO_FILL_MODE = "reflect"  # uint8/uint16 inputs: percentile or reflect
+        _C.INFER.MASK_ZERO_OUTPUT = True
         _C.INFER.AMP = True
         _C.INFER.BATCH_SIZE = 0  # 0: divide TRAIN.BATCH_SIZE over GPU workers (at least one)
         # Forward-only CUDA probing, independently in each inference GPU worker.
         _C.INFER.AUTO_BATCH_SIZE = False
-        _C.INFER.AUTO_BATCH_MAX_PER_GPU = 96
-        _C.INFER.AUTO_BATCH_MEMORY_FRACTION = 0.8
+        _C.INFER.AUTO_BATCH_MAX_PER_GPU = 64
+        _C.INFER.AUTO_BATCH_MEMORY_FRACTION = 0.75
         _C.INFER.PARALLEL_BLOCKS = True
         # 'uint16': watershed + semantic labels (legacy name); actual stored dtype
         #           is uint32 when skeleton-free instance labeling is enabled.

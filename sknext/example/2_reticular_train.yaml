@@ -20,6 +20,7 @@ DATA:
         PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/reticular_val/raw'
         GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/reticular_val/label'
     INFER:
+        REGION_ZYX: []  # Full volume, or e.g. [[32, 48], [100, 356], [200, 456]] (stops excluded).
         PATH: ''
         GT_PATH: ''
         CHANNEL: [0]

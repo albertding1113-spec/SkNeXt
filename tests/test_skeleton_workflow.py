@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -35,8 +36,10 @@ class SkeletonWorkflowTests(unittest.TestCase):
         (self.swcs / '0042.swc').write_text(
             '1 1 2 6 6 1 -1\n2 2 6 6 6 1 1\n3 2 10 6 6 1 2\n')
 
-    def workflow(self, volume, **kwargs):
+    def workflow(self, volume, stored_region=None, **kwargs):
         self.reader = Reader(volume)
+        if stored_region is not None:
+            self.reader.root = SimpleNamespace(attrs={"sknext_source_region_zyx": stored_region})
         settings = dict(channel=[0], min_values=[1], subregion=[[-1]],
                         central_block=(6, 6, 6), block_halo=(5, 5, 5))
         settings.update(kwargs)
@@ -73,6 +76,24 @@ class SkeletonWorkflowTests(unittest.TestCase):
         volume[0, :6, 6, 6] = 1
         self.workflow(volume, central_block=(14, 14, 14)).run()
         self.assertFalse(list((self.root / 'out').rglob('data.json')))
+
+    def test_region_export_uses_original_swc_coordinates(self):
+        volume = np.zeros((1, 14, 14, 14), dtype=np.uint8)
+        volume[0, 5:8, 5:8, 5:8] = 1
+        region = [[3, 10], [2, 11], [4, 12]]
+        self.workflow(volume, region_zyx=region).run()
+        files = list((self.root / 'out').rglob('data.json'))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(json.loads(files[0].read_text())['min_coord'], [[5, 8]] * 3)
+
+    def test_subregion_of_cropped_prediction_uses_saved_offset(self):
+        volume = np.zeros((1, 9, 10, 11), dtype=np.uint8)
+        volume[0, 2:5, 3:6, 4:7] = 1
+        stored = [[3, 12], [2, 12], [1, 12]]
+        self.workflow(volume, stored_region=stored, region_zyx=[[4, 10]] * 3).run()
+        files = list((self.root / 'out').rglob('data.json'))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(json.loads(files[0].read_text())['min_coord'], [[5, 8]] * 3)
 
     def test_equal_bounding_minima_do_not_overwrite(self):
         volume = np.zeros((1, 14, 14, 14), dtype=np.uint8)

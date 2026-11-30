@@ -7,6 +7,7 @@ from scipy import ndimage as ndi
 from sknext.skeleton.skeleton import SkeletonManager
 from sknext.utils.progress import time_str
 from sknext.data.imageIO import get_coord_after_padding, central_block_coordinates_iter
+from sknext.data.inference_region import select_inference_region
 
 class Skeleton_Workflow():
     """Extract segmented components associated with neuronal skeletons.
@@ -23,7 +24,8 @@ class Skeleton_Workflow():
                  block_halo = (64, 128, 128),
                  connectivity = 1,
                  min_values = (10, 10),
-                 subregion = ((0, 1, 2, 3, 4), (3, 4))):
+                 subregion = ((0, 1, 2, 3, 4), (3, 4)),
+                 region_zyx = ()):
         """
         :param subregion: 0 undefined, 1 soma, 2 axon, 3 basal dendrite, 4 apical dendrite
                     Example-- mito: [0,1,2,3,4] or [-1], spine: [3,4], bouton: [2]. [-1] for other cell types.
@@ -48,6 +50,19 @@ class Skeleton_Workflow():
                 raise ValueError("Input must have a nonempty CZYX shape.")
             if any(ch >= self.reader.shape[0] for ch in self.channel):
                 raise ValueError("Selected channel is outside the input CZYX shape.")
+            # Cropped segmentations record their bounds in the SWC coordinate frame.
+            attrs = getattr(getattr(self.reader, "root", None), "attrs", {})
+            stored_region = attrs.get("sknext_source_region_zyx", [])
+            if stored_region and tuple(stop - start for start, stop in stored_region) != self.reader.shape[1:]:
+                raise ValueError("Stored source region must match the segmentation's spatial shape.")
+            origin = tuple(start for start, stop in stored_region) or (0, 0, 0)
+        except Exception:
+            self.reader.close()
+            raise
+        self.reader = select_inference_region(self.reader, region_zyx, source_origin=origin)
+        bounds = getattr(self.reader, "region_zyx", stored_region)
+        self.source_offset = np.asarray([start for start, stop in bounds] or origin)[:, None]
+        try:
             self.create_result_dir()
         except Exception:
             self.reader.close()
@@ -213,12 +228,13 @@ class Skeleton_Workflow():
             # start calculate
             for i, c_coord in enumerate(central_coord):
                 coord, coord_in_block = get_coord_after_padding(self.reader.shape[1:4], c_coord, self.block_halo)
-                cropped_skeleton = self.skeleton.crop_skeletons(coord) # navis.NeuronList
+                source_coord = coord + self.source_offset
+                cropped_skeleton = self.skeleton.crop_skeletons(source_coord)
                 if len(cropped_skeleton) == 0: continue
-                skeleton_mask = self.skeleton.create_cropped_skeleton_mask(cropped_skeleton, coord)
+                skeleton_mask = self.skeleton.create_cropped_skeleton_mask(cropped_skeleton, source_coord)
                 for ch in range(len(self.channel)):
                     block = self.reader[self.channel[ch], coord[0, 0]:coord[0, 1], coord[1, 0]:coord[1, 1], coord[2, 0]:coord[2, 1],]
-                    self.calc_save_one_block(block, skeleton_mask, ch, coord, coord_in_block)
+                    self.calc_save_one_block(block, skeleton_mask, ch, source_coord, coord_in_block)
                     print(f"{time_str()} [BLOCK{i + 1:07d}/{total_block_num:07d}] "
                           f"[CHANNEL {self.channel[ch]}] [SKELETON] processed", flush=True)
         finally:

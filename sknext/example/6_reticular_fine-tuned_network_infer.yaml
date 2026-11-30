@@ -20,6 +20,7 @@ DATA:
         PATH: ''
         GT_PATH: ''
     INFER:
+        REGION_ZYX: []  # Full volume, or e.g. [[32, 48], [100, 356], [200, 456]] (stops excluded).
         PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/reticular_val/raw'
         GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/reticular_val/inferred'
         CHANNEL: [0]
@@ -42,6 +43,7 @@ TRAIN:
 
 INFER:
     ENABLE: True
+    ZERO_FILL_MODE: "percentile"  # Set to "reflect" for reflection with nearest-voxel fallback.
     AUTO_BATCH_SIZE: True
     THRESHOLD: 0.3
     SAVE_PROBABILITIES: True

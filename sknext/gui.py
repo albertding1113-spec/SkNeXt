@@ -25,6 +25,7 @@ DERIVED = {
     "DATA.INFER.INFER_LOG",
 }
 CHOICES = {
+    "INFER.ZERO_FILL_MODE": ("percentile", "reflect"),
     "TRAIN.OPTIMIZER": ("ADAMW", "ADAM", "SGD"),
     "TRAIN.LR_SCHEDULER.NAME": ("warmupcosine", "one_cycle"),
     "DATA.NORMALIZATION.TYPE": ("zero_mean_unit_variance", "scale_range"),

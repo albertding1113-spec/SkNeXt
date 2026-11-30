@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterable, Sequence
 from sknext.run.base_workflow import Base_Workflow
 from sknext.data.imageIO import get_tif_path_in_folder, get_tif_path_dict_in_folder, pair_raw_and_label_tiffs, patch_coordinates_iter, get_coord_after_padding, central_block_coordinates_iter
 from sknext.data.datasetIO import tif_list_to_zarr, detect_path_type, IMSReader, ZarrIOManager
+from sknext.data.inference_region import select_inference_region
 from sknext.data.data_loader import ZarrPatchLoader
 from sknext.data.label import watershed_with_sk
 from sknext.data.preprocessing import reflect_padding_img, preprocess_img
@@ -28,6 +29,8 @@ from sknext.utils.execution import (prepare_once, make_loader, set_epoch, primar
     reduce_metrics, validation_model, training_rng_states)
 from sknext.model.scheduler import build_onecycle_scheduler, build_warmup_cosine_scheduler
 from sknext.utils.utils import get_cfg_value, time_str
+from sknext.utils.patch_cache import (MANIFEST_NAME, patch_manifest,
+                                      patch_store_matches, write_patch_manifest)
 from sknext.model.loss import instance_segmentation_loss, instance_segmentation_metrics
 from sknext.utils.model_info import print_cuda_memory, print_model_parameters, profile_forward_memory
 from sknext.utils.checkpoint import (read_checkpoint, load_model_weights,
@@ -106,7 +109,7 @@ class Segmentation_Workflow(Base_Workflow):
 
         Resolves instance/semantic label files, crops patches, and writes raw and
         label arrays. Patch filtering applies to training data only. With
-        TRAIN.REUSE_PATCH_STORES, existing stores are reused independently.
+        TRAIN.REUSE_PATCH_STORES, stores with unchanged inputs/settings are reused.
         """
         self.train_tif_list = get_tif_path_in_folder(self.train_path)
         self.train_gt_tif_dict = get_tif_path_dict_in_folder(self.train_gt_path, self.channels)
@@ -119,9 +122,20 @@ class Segmentation_Workflow(Base_Workflow):
         reuse = bool(get_cfg_value(self.cfg, "TRAIN.REUSE_PATCH_STORES", False))
         for split in ("train", "val"):
             store_path = getattr(self, f"{split}_zarr_path")
-            if reuse and store_path.is_dir():
+            manifest = patch_manifest(
+                getattr(self, f"{split}_tif_list"), getattr(self, f"{split}_gt_tif_dict"),
+                patch_size=self.patch_size, overlap=getattr(self, f"{split}_overlap"),
+                padding=getattr(self, f"{split}_padding"), preprocess=self.preprocess_dict,
+                channels=self.channels, channel_options=self.channels_extra_opts,
+                filter=self.filter_dict if split == "train" else None,
+                normalize_per_patch=True)
+            if reuse and store_path.is_dir() and patch_store_matches(store_path, manifest):
                 print(f"{time_str()} reusing {split} patch store: {store_path}", flush=True)
                 continue
+            print(f"{time_str()} rebuilding {split} patch store "
+                  f"(reuse disabled, missing store, or changed/untracked inputs): {store_path}", flush=True)
+            # An interrupted rebuild must never retain an old completion record.
+            (store_path / MANIFEST_NAME).unlink(missing_ok=True)
             # Keep validation unfiltered to avoid biasing reported metrics.
             tif_list_to_zarr(
                 getattr(self, f"{split}_tif_list"), getattr(self, f"{split}_gt_tif_dict"),
@@ -131,6 +145,7 @@ class Segmentation_Workflow(Base_Workflow):
                 filter_dict=self.filter_dict if split == "train" else None,
                 normalize_per_patch=True,
                 conversion_workers=get_cfg_value(self.cfg, "DATA.CONVERSION_WORKERS", 0))
+            write_patch_manifest(store_path, manifest)
 
     def _prepare_training_stores(self):
         self.save_patch_as_zarr()
@@ -399,6 +414,9 @@ class Segmentation_Workflow(Base_Workflow):
         elif file_type == "ims":
             self.infer_reader = IMSReader(self.infer_path)
         else: raise FileNotFoundError(f"file type {file_type} is not supported.")
+        self.infer_reader = select_inference_region(self.infer_reader, self.cfg.DATA.INFER.REGION_ZYX)
+        region = getattr(self.infer_reader, "region_zyx", [])
+        self.source_offset = np.asarray([start for start, stop in region] or [0, 0, 0])[:, None]
 
     def _resolve_infer_output_paths(self):
         """Resolve separate segmentation and probability OME-Zarr destinations."""
@@ -480,6 +498,10 @@ class Segmentation_Workflow(Base_Workflow):
                 "overlap_blending": "weighted_mean",
                 "value_range": [0.0, 1.0],
             }
+
+        for writer in (self.infer_writer, self.infer_raw_writer):
+            if writer is not None and hasattr(self.infer_reader, "region_zyx"):
+                writer.root.attrs["sknext_source_region_zyx"] = self.infer_reader.region_zyx
 
     def define_postprocess_channels(self):
         """Derive output layout from explicit model-channel indices (never slices)."""
@@ -752,7 +774,7 @@ class Segmentation_Workflow(Base_Workflow):
                     coord, coord_in_block = get_coord_after_padding(
                         self.infer_reader.shape[1:4], c_coord, self.block_padding)
                     if hasattr(self, "skeleton_manager"):
-                        cropped_skeleton = self.skeleton_manager.crop_skeletons(coord)
+                        cropped_skeleton = self.skeleton_manager.crop_skeletons(coord + self.source_offset)
                     else:
                         cropped_skeleton = []
                     should_predict = (not self.skeleton_flag) or bool(len(cropped_skeleton)) or self.raw_all_blocks
@@ -823,7 +845,7 @@ class Segmentation_Workflow(Base_Workflow):
         """Predict and post-process one spatial block using overlapping patches.
 
         Args:
-            coord: Global (3, 2) half-open ZYX bounds of the block to read.
+            coord: (3, 2) half-open ZYX bounds relative to the inference region.
             skeleton: Skeletons cropped to this block for watershed seeding.
 
         Returns:
@@ -892,11 +914,18 @@ class Segmentation_Workflow(Base_Workflow):
         # Numerical roundoff during weighted accumulation can move probabilities
         # a few ULPs outside the sigmoid range.
         np.clip(block_pred, 0.0, 1.0, out=block_pred)
+        from sknext.data.preprocessing import inference_zero_mask
+        missing = inference_zero_mask(block_raw, getattr(self.cfg.INFER, "MASK_ZERO_OUTPUT", True))
+        if missing is not None:
+            block_pred[:, missing] = 0
         # Float32 is the final overlap-blended probability output, not logits.
         raw_result = block_pred if self.save_raw_predictions else None
         seg_result = None
         if self.save_segmentation:
             seg_result = self._postprocess_block_predictions(block_pred, coord, skeleton)
+            if missing is not None:
+                # Watershed and hole filling can assign labels inside a missing region.
+                seg_result[:, missing] = 0
         return seg_result, raw_result
 
     def _postprocess_block_predictions(self, block_pred, coord, skeleton):
@@ -911,7 +940,7 @@ class Segmentation_Workflow(Base_Workflow):
             # SWC-free mode always watersheds from learned F/P/C seed maps.
             if not self.skeleton_flag or len(skeleton) > 0:
                 skeleton_label = (
-                    self.skeleton_manager.create_cropped_skeleton_mask(skeleton, coord)
+                    self.skeleton_manager.create_cropped_skeleton_mask(skeleton, coord + self.source_offset)
                     if self.skeleton_flag else None
                 )
                 block_result[0, ...] = watershed_with_sk(
@@ -1069,11 +1098,12 @@ class Segmentation_Workflow(Base_Workflow):
         if current_batch_size != len(p_overlap_widths):
             raise ValueError("p_coord_list and p_overlap_widths must have the same length.")
         from sknext.data.preprocessing import fill_inference_zeros
+        zero_fill_mode = getattr(getattr(self.cfg, "INFER", None), "ZERO_FILL_MODE", "percentile")
         patch_raw = np.zeros((current_batch_size, self.patch_size[3], *self.patch_size[0:3],), dtype=np.float32,)  # BCZYX: retain normalized fractional values
         for i, p_coord in enumerate(p_coord_list):
             patch = block_raw[
                 :, p_coord[0, 0]:p_coord[0, 1], p_coord[1, 0]:p_coord[1, 1],p_coord[2, 0]:p_coord[2, 1],]  # CZYX
-            patch = fill_inference_zeros(patch)
+            patch = fill_inference_zeros(patch, zero_fill_mode)
             if patch.shape[1:4] != patch_raw.shape[2:5]:
                 patch = reflect_padding_img(patch, patch_raw.shape[2:5])
             patch_raw[i, ...] = preprocess_img(patch, self.preprocess_dict)
@@ -1142,6 +1172,7 @@ class Segmentation_Workflow(Base_Workflow):
 
     def _build_infer_manifest(self):
         """Fingerprint inference output settings, excluding execution batch size."""
+        from sknext.data.preprocessing import zero_fill_policy
         source = Path(self.infer_path).resolve()
         if source.is_file():
             input_metadata = self._file_identity(source)
@@ -1179,7 +1210,7 @@ class Segmentation_Workflow(Base_Workflow):
                   "selected_raw_channels": list(self.infer_channel),
                   "model": str(architecture_cfg), "task": str(self.cfg.TASK),
                   "normalization": str(self.cfg.DATA.NORMALIZATION),
-                  "zero_fill_policy": "uint8_uint16_nonzero_p1_per_patch_v1",
+                  "zero_fill_policy": zero_fill_policy(getattr(self.cfg.INFER, "ZERO_FILL_MODE", "percentile")),
                   "patch_size": list(self.patch_size),
                   "infer_overlap": list(map(int, self.infer_overlap)),
                   "infer_padding": list(self.infer_padding),
@@ -1196,6 +1227,12 @@ class Segmentation_Workflow(Base_Workflow):
                   "stitch_min_overlap_voxels": int(self.cfg.INFER.STITCH_MIN_OVERLAP_VOXELS),
                   "stitch_min_fraction": float(self.cfg.INFER.STITCH_MIN_FRACTION),
                   "output_channel_names": list(self.output_channel_names)}
+        if getattr(self.cfg.INFER, "MASK_ZERO_OUTPUT", True):
+            fields["mask_zero_output"] = True
+        if getattr(self.cfg.INFER, "AUTO_BATCH_SIZE", False):
+            fields["auto_batch_validation"] = "single_patch_v1"
+        if hasattr(self.infer_reader, "region_zyx"):
+            fields["region_zyx"] = self.infer_reader.region_zyx
         return fields
 
     def save_infer_log(self) -> Path:

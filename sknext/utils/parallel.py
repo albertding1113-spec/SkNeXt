@@ -57,7 +57,7 @@ def configured_inference_batch(cfg):
     return value if value > 0 else int(cfgvalue(cfg, 'TRAIN.BATCH_SIZE', 1))
 
 
-def reduce_inference_batch(model, failed_batch, device):
+def reduce_inference_batch(model, failed_batch, device, reason='CUDA OOM'):
     """Release failed CUDA allocations and cache a 20% smaller retry batch.
 
     Call after leaving the exception handler so its traceback is released.
@@ -69,15 +69,34 @@ def reduce_inference_batch(model, failed_batch, device):
     gc.collect()
     torch.cuda.empty_cache()
     cached = getattr(model, '_sknext_inference_batch', None)
-    if cached is not None:
+    # A tail can fail numerically even when a larger batch was verified.
+    if cached is not None and (reason == 'CUDA OOM' or failed_batch == cached[1]):
         model._sknext_inference_batch = (cached[0], batch)
-    log_message(f'[AUTO INFER BATCH] {device}: CUDA OOM; retrying with batch={batch}',
+    log_message(f'[AUTO INFER BATCH] {device}: {reason}; retrying with batch={batch}',
                 flush=True)
     return batch
 
 
+def _batch_mismatch(inputs, predictions, predict):
+    """Compare each slot to its real patch predicted alone, checking the tail first."""
+    import numpy as np
+    if len(predictions) != len(inputs):
+        return f'expected {len(inputs)} predictions, got {len(predictions)}'
+    for i in reversed(range(len(inputs))):
+        reference = predict(inputs[i:i + 1])
+        if not np.isfinite(reference).all():
+            raise ValueError('Nonfinite batch-size-1 inference reference')
+        candidate = predictions[i:i + 1]
+        # Compare post-sigmoid probabilities (or normalized SR intensities).
+        # Allow small differences between floating-point convolution algorithms.
+        if (candidate.shape != reference.shape or
+                not np.allclose(candidate, reference, atol=0.02, rtol=0.01)):
+            return f'batch={len(inputs)} slot={i} disagrees with batch size 1'
+    return None
+
+
 def predict_inference_batches(model, cfg, device, inputs, predict):
-    """Retry pure predictions on OOM, returning CPU arrays in input order.
+    """Verify new automatic batch lengths and retry failures before blending.
 
     The callback owns GPU tensors and must return a NumPy array before any
     blending or output writes. Failed attempts therefore have no side effects.
@@ -85,22 +104,45 @@ def predict_inference_batches(model, cfg, device, inputs, predict):
     import numpy as np
     import torch
     from sknext.utils.execution import cfgvalue
-    automatic = bool(cfgvalue(cfg, 'INFER.AUTO_BATCH_SIZE', False))
+    from sknext.utils.progress import log_message
+    if not cfgvalue(cfg, 'INFER.AUTO_BATCH_SIZE', False):
+        return predict(inputs)
     cached = getattr(model, '_sknext_inference_batch', None)
-    batch = min(len(inputs), cached[1]) if automatic and cached else len(inputs)
+    batch = min(len(inputs), cached[1]) if cached else len(inputs)
+    if not hasattr(model, '_sknext_batch_limits'):
+        model._sknext_batch_limits = {}
+    limits = model._sknext_batch_limits
     outputs = []
     start = 0
     while start < len(inputs):
         end = min(start + batch, len(inputs))
-        retry = False
+        size = end - start
+        limit = limits.get(size)
+        if limit is not None and limit < size:
+            batch = limit
+            continue
+        reason = None
         try:
-            result = predict(inputs[start:end])
+            patches = inputs[start:end]
+            result = predict(patches)
+            if limit is None:
+                if size == 1:
+                    if not np.isfinite(result).all():
+                        raise ValueError('Nonfinite batch-size-1 inference prediction')
+                else:
+                    reason = _batch_mismatch(patches, result, predict)
+                if reason is None:
+                    limits[size] = size
+                    log_message(f'[AUTO INFER BATCH] {device}: verified batch={size}', flush=True)
+                else:
+                    del result
         except torch.cuda.OutOfMemoryError:
-            if not automatic or end - start <= 1:
+            if size == 1:
                 raise
-            retry = True
-        if retry:
-            batch = reduce_inference_batch(model, end - start, device)
+            reason = 'CUDA OOM'
+        if reason:
+            batch = reduce_inference_batch(model, size, device, reason)
+            limits[size] = batch
             continue
         outputs.append(result)
         start = end
@@ -125,4 +167,5 @@ def resolve_inference_batch(model, cfg, device, workflow, *, amp=False):
             model, (patch[-1], *patch[:3]), device, workflow=workflow,
             amp=amp, maximum=maximum, memory_fraction=fraction)
         model._sknext_inference_batch = (key, batch)
+        model._sknext_batch_limits = {}
     return model._sknext_inference_batch[1]

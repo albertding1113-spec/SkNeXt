@@ -28,6 +28,7 @@ import torch
 import yaml
 
 from sknext.data.data_loader import ZarrPatchLoader
+from sknext.data.inference_region import select_inference_region
 from sknext.data.datasetIO import (tif_list_to_zarr, IMSReader, ZarrIOManager,
                                    detect_path_type)
 from sknext.data.imageIO import (get_tif_path_dict_in_folder,
@@ -181,6 +182,8 @@ def _dataset_path(raw_dir: Path, part: str) -> Path:
 
 
 def prepare_patch_data(cfg: dict, part: str, names: list[str]) -> Path:
+    from sknext.utils.patch_cache import (MANIFEST_NAME, patch_manifest,
+                                          patch_store_matches, write_patch_manifest)
     files, groups, raw_dir = _pair_training_files(cfg, part, names)
     output = _dataset_path(raw_dir, part)
     filt = cfgget(cfg, 'DATA.TRAIN.FILTER', {}) if part == 'TRAIN' else {}
@@ -193,6 +196,19 @@ def prepare_patch_data(cfg: dict, part: str, names: list[str]) -> Path:
     channel_extra = cfgget(cfg, 'TASK.CHANNELS_EXTRA_OPTS', [{}])
     if isinstance(channel_extra, list):
         channel_extra = channel_extra[0] if channel_extra else {}
+    manifest = patch_manifest(
+        files, groups, task='semantic', patch_size=tuple(cfgget(cfg, 'DATA.PATCH_SIZE')),
+        overlap=overlap_voxels(cfg, part),
+        padding=tuple(cfgget(cfg, f'DATA.{part}.PADDING', [0,0,0])),
+        preprocess=normalize_options(cfg), channels=names,
+        channel_options=channel_extra, filter=fd, normalize_per_patch=True)
+    if (cfgget(cfg, 'TRAIN.REUSE_PATCH_STORES', False) and output.is_dir()
+            and patch_store_matches(output, manifest)):
+        log_message(f'[SEMANTIC] {part}: reusing patches from {output}')
+        return output
+    log_message(f'[SEMANTIC] {part}: rebuilding patches (reuse disabled, missing store, '
+                f'or changed/untracked inputs): {output}')
+    (output / MANIFEST_NAME).unlink(missing_ok=True)
     tif_list_to_zarr(
         files, groups, output,
         patch_size=tuple(cfgget(cfg, 'DATA.PATCH_SIZE')),
@@ -203,6 +219,7 @@ def prepare_patch_data(cfg: dict, part: str, names: list[str]) -> Path:
         filter_dict=fd, normalize_per_patch=True,
         conversion_workers=cfgget(cfg, 'DATA.CONVERSION_WORKERS', 0),
     )
+    write_patch_manifest(output, manifest)
     return output
 
 
@@ -455,16 +472,19 @@ class _TiffReader:
         del self.data
 
 
-def _input_reader(path: Path, channel_indices: list[int]):
+def _input_reader(path: Path, channel_indices: list[int], region=()):
     if path.suffix.lower() in {'.tif', '.tiff'}:
-        return _TiffReader(path), channel_indices
-    kind = detect_path_type(path)
-    if kind == 'ims':
-        # Logical reader channels now follow requested channel order.
-        return IMSReader(path, channel=channel_indices), list(range(len(channel_indices)))
-    if kind == 'zarr':
-        return ZarrIOManager(path, mode='r'), channel_indices
-    raise ValueError(f'Inference expects TIFF, .ims or CZYX OME-Zarr, got {path}')
+        reader = _TiffReader(path)
+    else:
+        kind = detect_path_type(path)
+        if kind == 'ims':
+            reader = IMSReader(path, channel=channel_indices)
+            channel_indices = list(range(len(channel_indices)))
+        elif kind == 'zarr':
+            reader = ZarrIOManager(path, mode='r')
+        else:
+            raise ValueError(f'Inference expects TIFF, .ims or CZYX OME-Zarr, got {path}')
+    return select_inference_region(reader, region), channel_indices
 
 
 def _window(patch: tuple[int, int, int]) -> np.ndarray:
@@ -497,11 +517,16 @@ def _predict_block(model, raw: np.ndarray, cfg: dict, device: torch.device,
     win = _window(patch_size)
     overlap = overlap_voxels(cfg, 'INFER')
     coords = list(patch_coordinates_iter(sz, patch_size, overlap, (0,0,0)))
-    from sknext.utils.parallel import resolve_inference_batch
+    from sknext.utils.parallel import predict_inference_batches, resolve_inference_batch
     batch_size = resolve_inference_batch(model, cfg, device, 'semantic', amp=amp)
-    from sknext.data.preprocessing import fill_inference_zeros
+    from sknext.data.preprocessing import fill_inference_zeros, inference_zero_mask
     norm = normalize_options(cfg)
+    zero_fill_mode = cfgget(cfg, 'INFER.ZERO_FILL_MODE', 'percentile')
     skip_empty = bool(cfgget(cfg, 'INFER.SKIP_ZERO_PATCHES', True))
+
+    def predict(patches):
+        return _semantic_batch_probabilities(model, patches, device, amp)
+
     batch_start = 0
     while batch_start < len(coords):
         coords_batch = coords[batch_start:batch_start+batch_size]
@@ -512,24 +537,14 @@ def _predict_block(model, raw: np.ndarray, cfg: dict, device: torch.device,
             raw_patch = raw[:,z0:z1,y0:y1,x0:x1]
             if skip_empty and not np.any(raw_patch):
                 continue
-            raw_patch = fill_inference_zeros(raw_patch)
+            raw_patch = fill_inference_zeros(raw_patch, zero_fill_mode)
             raw_patch = reflect_padding_img(raw_patch, patch_size)
             raw_patch = preprocess_img(raw_patch, norm).astype(np.float32, copy=False)
             tensor_patches.append(raw_patch)
             nonempty_indices.append(i)
         if nonempty_indices:
-            retry = False
-            try:
-                probabilities = _semantic_batch_probabilities(model, tensor_patches, device, amp)
-            except torch.cuda.OutOfMemoryError:
-                if not cfgget(cfg, 'INFER.AUTO_BATCH_SIZE', False) or len(nonempty_indices) <= 1:
-                    raise
-                retry = True
-            if retry:
-                # The exception traceback must be gone before clearing cached allocations.
-                from sknext.utils.parallel import reduce_inference_batch
-                batch_size = reduce_inference_batch(model, len(nonempty_indices), device)
-                continue
+            probabilities = predict_inference_batches(model, cfg, device, tensor_patches, predict)
+            batch_size = resolve_inference_batch(model, cfg, device, 'semantic', amp=amp)
         else:
             probabilities = np.zeros((0,len(names),*patch_size),dtype=np.float32)
         results = {i: probabilities[j] for j,i in enumerate(nonempty_indices)}
@@ -542,7 +557,11 @@ def _predict_block(model, raw: np.ndarray, cfg: dict, device: torch.device,
                 accum[:, z0:z1,y0:y1,x0:x1] += prob * weight[None]
             divisor[z0:z1,y0:y1,x0:x1] += weight
         batch_start += len(coords_batch)
-    return accum / np.maximum(divisor[None], 1e-8)
+    accum /= np.maximum(divisor[None], 1e-8)
+    missing = inference_zero_mask(raw, cfgget(cfg, 'INFER.MASK_ZERO_OUTPUT', True))
+    if missing is not None:
+        accum[:, missing] = 0
+    return accum
 
 
 def _resolved_output(cfg: dict, run_id: int) -> Path:
@@ -601,11 +620,12 @@ def _infer_source(model, cfg: dict, run_id: int, device: torch.device,
                   names: list[str], channels: list[int], amp: bool,
                   source: Path, output: Path, overwrite: bool, pool=None) -> None:
     """Segment one source with independent output stores and resume progress."""
+    from sknext.data.preprocessing import zero_fill_policy
     if output.resolve() == source.resolve():
         raise ValueError('DATA.INFER.GT_PATH must not overwrite the input data store')
     output.parent.mkdir(parents=True, exist_ok=True)
     progress = output.parent / (output.name + '.progress.json')
-    reader, logical_channels = _input_reader(source, channels)
+    reader, logical_channels = _input_reader(source, channels, cfgget(cfg, 'DATA.INFER.REGION_ZYX', []))
     try:
         if not logical_channels or min(logical_channels) < 0 or max(logical_channels) >= reader.shape[0]:
             raise ValueError(f'DATA.INFER.CHANNEL index out of range for {source}')
@@ -624,16 +644,23 @@ def _infer_source(model, cfg: dict, run_id: int, device: torch.device,
                     'patch_size':list(spatial_patch(cfg)), 'core_size':list(core_size),
                     'halo':list(halo), 'input_channels':channels,
                     'normalization': normalize_options(cfg),
-                    'zero_fill_policy': 'uint8_uint16_nonzero_p1_per_patch_v1',
+                    'zero_fill_policy': zero_fill_policy(cfgget(cfg, 'INFER.ZERO_FILL_MODE', 'percentile')),
                     'overlap_voxels': list(overlap_voxels(cfg, 'INFER')),
                     'skip_zero_patches': bool(cfgget(cfg, 'INFER.SKIP_ZERO_PATCHES', True)),
                     'amp': amp,
-                    'batch_size': max(1, int(cfgget(cfg, 'TRAIN.BATCH_SIZE', 1))),
+                    'batch_size': (None if cfgget(cfg, 'INFER.AUTO_BATCH_SIZE', False) else
+                                   int(cfgget(cfg, 'INFER.BATCH_SIZE', 0) or cfgget(cfg, 'TRAIN.BATCH_SIZE', 1))),
                     'checkpoint':str(checkpoint_read_path(cfg, run_id).resolve()),
                     'checkpoint_size':checkpoint_read_path(cfg, run_id).stat().st_size,
                     'checkpoint_mtime_ns':checkpoint_read_path(cfg, run_id).stat().st_mtime_ns,
                     'thresholds':get_thresholds(cfg,len(names)).tolist(),
                     'save_probabilities':bool(cfgget(cfg, 'INFER.SAVE_PROBABILITIES', False))}
+        if cfgget(cfg, 'INFER.MASK_ZERO_OUTPUT', True):
+            run_meta['mask_zero_output'] = True
+        if cfgget(cfg, 'INFER.AUTO_BATCH_SIZE', False):
+            run_meta['auto_batch_validation'] = 'single_patch_v1'
+        if hasattr(reader, 'region_zyx'):
+            run_meta['region_zyx'] = reader.region_zyx
         if run_meta['save_probabilities']:
             run_meta['probability_dtype'] = 'float32'
         if source.suffix.lower() in {'.tif', '.tiff'}:
@@ -648,12 +675,22 @@ def _infer_source(model, cfg: dict, run_id: int, device: torch.device,
             saved = json.loads(progress.read_text())
             # Batch size only groups patches; completed progress tracks spatial blocks.
             # Keep it in metadata for reference, but allow it to change on resume.
-            saved_meta = saved.get('meta')
-            saved_compat = ({k: v for k, v in saved_meta.items() if k != 'batch_size'}
-                            if isinstance(saved_meta, dict) else saved_meta)
-            current_compat = {k: v for k, v in run_meta.items() if k != 'batch_size'}
-            if saved_compat != current_compat:
-                raise RuntimeError('Cannot resume: inference configuration / checkpoint differs from progress metadata')
+            saved_meta = saved.get('meta') if isinstance(saved, dict) else None
+            if not isinstance(saved_meta, dict):
+                raise RuntimeError(f'Cannot resume from {progress}: missing or invalid run metadata. '
+                                   'Choose a fresh DATA.INFER.GT_PATH to start a new prediction.')
+            differences = []
+            for field in sorted((saved_meta.keys() | run_meta.keys()) - {'batch_size'}):
+                if field in saved_meta and field in run_meta and saved_meta[field] == run_meta[field]:
+                    continue
+                old = json.dumps(saved_meta[field]) if field in saved_meta else '<absent>'
+                new = json.dumps(run_meta[field]) if field in run_meta else '<absent>'
+                differences.append(f'  {field}: saved={old}, requested={new}')
+            if differences:
+                raise RuntimeError(
+                    f'Cannot resume from {progress}. Settings differ:\n' + '\n'.join(differences) +
+                    '\nRestore the saved settings to resume, or choose a fresh DATA.INFER.GT_PATH '
+                    'to start a separate prediction.')
             if not output.exists():
                 raise RuntimeError('Progress exists but output data is missing')
             completed = set(saved.get('completed', []))
@@ -685,6 +722,10 @@ def _infer_source(model, cfg: dict, run_id: int, device: torch.device,
                                           image_name='SkNeXt sigmoid probability maps')
                            if save_prob else None)
             try:
+                if hasattr(reader, 'region_zyx'):
+                    dst.root.attrs['sknext_source_region_zyx'] = reader.region_zyx
+                    if prob_writer is not None:
+                        prob_writer.root.attrs['sknext_source_region_zyx'] = reader.region_zyx
                 if prob_writer is not None:
                     prob_writer.root.attrs['sknext_prediction'] = {
                         'kind': 'sigmoid_probability', 'dtype': 'float32',

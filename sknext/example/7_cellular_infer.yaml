@@ -1,0 +1,36 @@
+SYSTEM:
+    DEVICE: "gpu"
+
+PATHS:
+    RESULT_DIR:
+        PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/result'
+
+TASK:
+    CHANNELS: ["S.cellular"]
+    CHANNEL_WEIGHTS: [1]
+
+DATA:
+    PATCH_SIZE: [32, 256, 256, 1]
+    NORMALIZATION:
+        TYPE: "zero_mean_unit_variance"
+    INFER:
+        REGION_ZYX: []
+        PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261110_Cdh5_Ci01Ci60/261118_X0-138400_Y6000-91200_Z300-500/261118_X0-138400_Y6000-91200_Z300-500.ims'
+        GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261110_Cdh5_Ci01Ci60/261118_X0-138400_Y6000-91200_Z300-500/261118_X0-138400_Y6000-91200_Z300-500_cdh5.ome.zarr'
+        CHANNEL: [1]
+
+MODEL:
+    ARCHITECTURE: "unext_v2"
+    LOAD_CHECKPOINT: True
+    FEATURE_MAPS: [32, 64, 128, 256, 320]
+
+TRAIN:
+    ENABLE: False
+    RESUME: False
+
+INFER:
+    ENABLE: True
+    ZERO_FILL_MODE: "reflect"
+    THRESHOLD: 0.5
+    AUTO_BATCH_SIZE: True
+

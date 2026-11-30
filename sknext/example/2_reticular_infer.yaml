@@ -14,8 +14,9 @@ DATA:
     NORMALIZATION:
         TYPE: "zero_mean_unit_variance"
     INFER:
+        REGION_ZYX: []  # Full volume, or e.g. [[32, 48], [100, 356], [200, 456]] (stops excluded).
         PATH: '/HWFS/zhaohu_lab/dingjiayi/data/260928_ER-mBaoJin_mito-mScarlet3H/261029_X18000-51000_Y9000-41000_Z1500-5000/261029_X18000-51000_Y9000-41000_Z1500-5000.ims'
-        GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/260928_ER-mBaoJin_mito-mScarlet3H/261029_X18000-51000_Y9000-41000_Z1500-5000/261029_X18000-51000_Y9000-41000_Z1500-5000_ER_test2.ome.zarr'
+        GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/260928_ER-mBaoJin_mito-mScarlet3H/261029_X18000-51000_Y9000-41000_Z1500-5000/261029_X18000-51000_Y9000-41000_Z1500-5000_ER.ome.zarr'
         CHANNEL: [0]
 
 MODEL:
@@ -29,6 +30,7 @@ TRAIN:
 
 INFER:
     ENABLE: True
+    ZERO_FILL_MODE: "percentile"  # Set to "reflect" for reflection with nearest-voxel fallback.
     AUTO_BATCH_SIZE: True
     THRESHOLD: 0.4
     SAVE_PROBABILITIES: False

@@ -33,6 +33,7 @@ DATA:
         PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/instance_val/raw'
         GT_PATH: '/HWFS/zhaohu_lab/dingjiayi/data/261020_SkNeXt_dataset/dataset/instance_val/label'
     INFER:
+        REGION_ZYX: []  # Full volume, or e.g. [[32, 48], [100, 356], [200, 456]] (stops excluded).
         PATH: ''
         GT_PATH: ''
         CHANNEL: [0]
@@ -73,6 +74,7 @@ TRAIN:
 
 INFER:
     ENABLE: True
+    ZERO_FILL_MODE: "percentile"  # Set to "reflect" for reflection with nearest-voxel fallback.
     OUTPUT_MODE: "uint16" # "uint16", "float32", "both"
     SKELETON:
         ENABLE: True
